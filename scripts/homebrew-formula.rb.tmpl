@@ -33,6 +33,7 @@ class YunduDaemon < Formula
   def install
     bin.install "yundu"
     bin.install_symlink "yundu" => "yundu-daemon"
+    generate_completions_from_executable(bin/"yundu", "completions")
   end
 
   def caveats

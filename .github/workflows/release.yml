@@ -279,66 +279,42 @@ jobs:
             aws s3 cp "release-assets/${name}" "s3://yunduapi-downloads/latest/${name}" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
           done
           aws s3 cp release-assets/latest.json "s3://yunduapi-downloads/latest.json" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
-      - name: Update Formula/yundu-daemon.rb in yundu-ai/homebrew-tap
+      - name: Mint short-lived GitHub App token for yundu-ai/homebrew-tap
+        id: tap-app-token
+        if: ${{ secrets.HOMEBREW_TAP_APP_ID != '' && secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: yundu-ai
+          repositories: homebrew-tap
+      - name: Update Formula/yundu-daemon.rb and Aliases/yundu in yundu-ai/homebrew-tap
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.tap-app-token.outputs.token || secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            echo "Neither HOMEBREW_TAP_APP_* nor HOMEBREW_TAP_TOKEN configured; skipping Homebrew tap update."
             exit 0
           fi
-          python3 - <<'PY'
-          import base64
-          import json
-          import os
-          import subprocess
-          import sys
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$TAP_DIR"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          git -c "http.extraHeader=${AUTH_HEADER}" clone --depth 1 --branch main \
+            https://github.com/yundu-ai/homebrew-tap.git "$TAP_DIR"
 
-          version = os.environ["VERSION"]
-          repo = "yundu-ai/homebrew-tap"
-          path = "Formula/yundu-daemon.rb"
-          endpoint = f"repos/{repo}/contents/{path}"
+          mkdir -p "$TAP_DIR/Formula" "$TAP_DIR/Aliases"
+          cp release-assets/yundu-daemon.rb "$TAP_DIR/Formula/yundu-daemon.rb"
+          ln -sfn "../Formula/yundu-daemon.rb" "$TAP_DIR/Aliases/yundu"
 
-          with open("release-assets/yundu-daemon.rb", "rb") as f:
-              new_bytes = f.read()
-
-          existing_sha = None
-          existing_bytes = None
-          probe = subprocess.run(
-              ["gh", "api", endpoint],
-              capture_output=True,
-              text=True,
-          )
-          if probe.returncode == 0:
-              meta = json.loads(probe.stdout)
-              existing_sha = meta.get("sha")
-              if meta.get("content"):
-                  existing_bytes = base64.b64decode(meta["content"])
-          elif "404" not in (probe.stderr + probe.stdout) and "Not Found" not in (probe.stderr + probe.stdout):
-              sys.stderr.write(probe.stderr)
-              sys.exit(probe.returncode)
-
-          if existing_bytes == new_bytes:
-              print(f"{repo}/{path} is already up to date for v{version}; skipping commit.")
-              sys.exit(0)
-
-          payload = {
-              "message": f"yundu-daemon v{version}",
-              "content": base64.b64encode(new_bytes).decode("ascii"),
-              "branch": "main",
-          }
-          if existing_sha:
-              payload["sha"] = existing_sha
-
-          update = subprocess.run(
-              ["gh", "api", "--method", "PUT", endpoint, "--input", "-"],
-              input=json.dumps(payload),
-              text=True,
-              capture_output=True,
-          )
-          if update.returncode != 0:
-              sys.stderr.write(update.stderr)
-              sys.exit(update.returncode)
-          print(f"Updated {repo}/{path} to v{version}.")
-          PY
+          cd "$TAP_DIR"
+          if git status --porcelain | grep -q .; then
+            git config user.name "yundu-homebrew-tap-bot[bot]"
+            git config user.email "5963206+yundu-homebrew-tap-bot[bot]@users.noreply.github.com"
+            git add Formula/yundu-daemon.rb Aliases/yundu
+            git commit -m "yundu-daemon v${VERSION}"
+            git -c "http.extraHeader=${AUTH_HEADER}" push origin main
+            echo "Updated yundu-ai/homebrew-tap Formula/yundu-daemon.rb and Aliases/yundu to v${VERSION}."
+          else
+            echo "yundu-ai/homebrew-tap is already up to date for v${VERSION}; skipping commit."
+          fi
