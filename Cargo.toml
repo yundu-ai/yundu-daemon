@@ -1,0 +1,48 @@
+[package]
+name = "yundu-daemon"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Local cross-platform runtime daemon and CLI for agents.yunduapi.dev"
+license = "MIT"
+homepage = "https://agents.yunduapi.dev"
+repository = "https://github.com/yundu-ai/yundu-daemon"
+readme = "README.md"
+keywords = ["cli", "daemon", "agents", "yundu"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "yundu"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8.9", features = ["macros", "json", "ws"] }
+http-body-util = "0.1"
+futures-util = "0.3"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
+aes-gcm = "0.10.3"
+sha2 = "0.10.9"
+rand = "0.8.5"
+base64 = "0.22.1"
+clap = { version = "4.6", features = ["derive", "env", "suggestions", "color"] }
+clap_complete = "4.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1.0.104"
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["full", "test-util"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Yundu Agents Workspace
+    url: https://agents.yunduapi.dev
+    about: Open the web workspace for runtime nodes, issues, and runs.
+  - name: Homebrew Tap
+    url: https://github.com/yundu-ai/homebrew-tap
+    about: Formula repository for installing yundu-daemon via Homebrew.

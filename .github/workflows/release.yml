@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yundu-daemon-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate release tag and Cargo.toml version
+        id: meta
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          CARGO_VERSION="$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              pkg = tomllib.load(f)
+          print(pkg["package"]["version"])
+          PY
+          )"
+          if [[ "$CARGO_VERSION" != "$VERSION" ]]; then
+            echo "Version mismatch: tag requests $VERSION, but Cargo.toml is $CARGO_VERSION" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: yundu
+          - os: macos-14
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: yundu
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            ext: tar.gz
+            bin: yundu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            ext: tar.gz
+            bin: yundu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: yundu.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux'
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build yundu-daemon
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin yundu
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -czf "dist/yundu-daemon-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/yundu-daemon-${{ matrix.target }}.zip" -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: yundu-daemon-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Checkout formula template
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate and validate SHA256SUMS, latest.json, and Homebrew formula
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          cd release-assets
+          ARCHIVES=(
+            "yundu-daemon-aarch64-apple-darwin.tar.gz"
+            "yundu-daemon-aarch64-unknown-linux-musl.tar.gz"
+            "yundu-daemon-x86_64-apple-darwin.tar.gz"
+            "yundu-daemon-x86_64-pc-windows-msvc.zip"
+            "yundu-daemon-x86_64-unknown-linux-musl.tar.gz"
+          )
+          for archive in "${ARCHIVES[@]}"; do
+            if [[ ! -f "$archive" ]]; then
+              echo "Missing expected release archive: $archive" >&2
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          printf '{"version":"%s","tag":"%s"}\n' "$VERSION" "$RELEASE_TAG" > latest.json
+
+          SHA_DARWIN_ARM64=$(awk '$2 == "yundu-daemon-aarch64-apple-darwin.tar.gz" {print $1}' SHA256SUMS)
+          SHA_DARWIN_X64=$(awk '$2 == "yundu-daemon-x86_64-apple-darwin.tar.gz" {print $1}' SHA256SUMS)
+          SHA_LINUX_X64=$(awk '$2 == "yundu-daemon-x86_64-unknown-linux-musl.tar.gz" {print $1}' SHA256SUMS)
+          SHA_LINUX_ARM64=$(awk '$2 == "yundu-daemon-aarch64-unknown-linux-musl.tar.gz" {print $1}' SHA256SUMS)
+          for digest in "$SHA_DARWIN_ARM64" "$SHA_DARWIN_X64" "$SHA_LINUX_X64" "$SHA_LINUX_ARM64"; do
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid SHA-256 digest extracted: $digest" >&2
+              exit 1
+            fi
+          done
+
+          sed \
+            -e "s|__VERSION__|${VERSION}|g" \
+            -e "s|__SHA_DARWIN_ARM64__|${SHA_DARWIN_ARM64}|g" \
+            -e "s|__SHA_DARWIN_X64__|${SHA_DARWIN_X64}|g" \
+            -e "s|__SHA_LINUX_X64__|${SHA_LINUX_X64}|g" \
+            -e "s|__SHA_LINUX_ARM64__|${SHA_LINUX_ARM64}|g" \
+            ../scripts/homebrew-formula.rb.tmpl > yundu-daemon.rb
+
+          ruby -c yundu-daemon.rb
+          if grep -Eq '__[A-Z0-9_]+__' yundu-daemon.rb; then
+            echo "Unresolved template placeholder found in yundu-daemon.rb" >&2
+            exit 1
+          fi
+      - name: Upload release metadata artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: yundu-daemon-release-meta-${{ needs.validate.outputs.version }}
+          path: |
+            release-assets/SHA256SUMS
+            release-assets/latest.json
+            release-assets/yundu-daemon.rb
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## yundu-daemon v${VERSION}"
+            echo ""
+            echo "Cross-platform prebuilt binaries and SHA-256 checksums for \`yundu-daemon\` (local runtime daemon for [agents.yunduapi.dev](https://agents.yunduapi.dev))."
+            echo ""
+            echo "### Install"
+            echo ""
+            echo "**Homebrew (macOS / Linux)**"
+            echo '```bash'
+            echo "brew install yundu-ai/tap/yundu-daemon"
+            echo '```'
+            echo ""
+            echo "**Shell script (macOS / Linux)**"
+            echo '```bash'
+            echo "curl -fsSL https://agents.yunduapi.dev/install.sh | sh"
+            echo '```'
+            echo ""
+            echo "**PowerShell (Windows)**"
+            echo '```powershell'
+            echo "irm https://agents.yunduapi.dev/install.ps1 | iex"
+            echo '```'
+            echo ""
+            echo "### SHA256SUMS"
+            echo ""
+            echo '```text'
+            cat release-assets/SHA256SUMS
+            echo '```'
+          } > "$NOTES_FILE"
+
+          ASSETS=(
+            "release-assets/yundu-daemon-aarch64-apple-darwin.tar.gz"
+            "release-assets/yundu-daemon-aarch64-unknown-linux-musl.tar.gz"
+            "release-assets/yundu-daemon-x86_64-apple-darwin.tar.gz"
+            "release-assets/yundu-daemon-x86_64-pc-windows-msvc.zip"
+            "release-assets/yundu-daemon-x86_64-unknown-linux-musl.tar.gz"
+            "release-assets/SHA256SUMS"
+            "release-assets/latest.json"
+          )
+          if gh release view "v${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --clobber "${ASSETS[@]}"
+            gh release edit "v${VERSION}" --repo "${GITHUB_REPOSITORY}" \
+              --title "yundu-daemon v${VERSION}" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "v${VERSION}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "yundu-daemon v${VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              "${ASSETS[@]}"
+          fi
+      - name: Upload to isolated Cloudflare R2 downloads bucket
+        env:
+          R2_DOWNLOADS_ENDPOINT: ${{ secrets.R2_DOWNLOADS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_DOWNLOADS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_DOWNLOADS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          if [[ -z "${R2_DOWNLOADS_ENDPOINT:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "R2 downloads secrets not configured; skipping R2 upload."
+            exit 0
+          fi
+          FILES=(
+            "yundu-daemon-aarch64-apple-darwin.tar.gz"
+            "yundu-daemon-aarch64-unknown-linux-musl.tar.gz"
+            "yundu-daemon-x86_64-apple-darwin.tar.gz"
+            "yundu-daemon-x86_64-pc-windows-msvc.zip"
+            "yundu-daemon-x86_64-unknown-linux-musl.tar.gz"
+            "SHA256SUMS"
+            "latest.json"
+          )
+          for name in "${FILES[@]}"; do
+            aws s3 cp "release-assets/${name}" "s3://yunduapi-downloads/v${VERSION}/${name}" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
+            aws s3 cp "release-assets/${name}" "s3://yunduapi-downloads/latest/${name}" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
+          done
+          aws s3 cp release-assets/latest.json "s3://yunduapi-downloads/latest.json" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
+      - name: Update Formula/yundu-daemon.rb in yundu-ai/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import sys
+
+          version = os.environ["VERSION"]
+          repo = "yundu-ai/homebrew-tap"
+          path = "Formula/yundu-daemon.rb"
+          endpoint = f"repos/{repo}/contents/{path}"
+
+          with open("release-assets/yundu-daemon.rb", "rb") as f:
+              new_bytes = f.read()
+
+          existing_sha = None
+          existing_bytes = None
+          probe = subprocess.run(
+              ["gh", "api", endpoint],
+              capture_output=True,
+              text=True,
+          )
+          if probe.returncode == 0:
+              meta = json.loads(probe.stdout)
+              existing_sha = meta.get("sha")
+              if meta.get("content"):
+                  existing_bytes = base64.b64decode(meta["content"])
+          elif "404" not in (probe.stderr + probe.stdout) and "Not Found" not in (probe.stderr + probe.stdout):
+              sys.stderr.write(probe.stderr)
+              sys.exit(probe.returncode)
+
+          if existing_bytes == new_bytes:
+              print(f"{repo}/{path} is already up to date for v{version}; skipping commit.")
+              sys.exit(0)
+
+          payload = {
+              "message": f"yundu-daemon v{version}",
+              "content": base64.b64encode(new_bytes).decode("ascii"),
+              "branch": "main",
+          }
+          if existing_sha:
+              payload["sha"] = existing_sha
+
+          update = subprocess.run(
+              ["gh", "api", "--method", "PUT", endpoint, "--input", "-"],
+              input=json.dumps(payload),
+              text=True,
+              capture_output=True,
+          )
+          if update.returncode != 0:
+              sys.stderr.write(update.stderr)
+              sys.exit(update.returncode)
+          print(f"Updated {repo}/{path} to v{version}.")
+          PY

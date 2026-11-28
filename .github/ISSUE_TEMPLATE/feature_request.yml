@@ -1,0 +1,11 @@
+name: Feature Request
+description: Suggest an improvement or new local CLI adapter for yundu-daemon.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature description
+      description: Describe the workflow, platform, or coding CLI adapter you would like supported.
+    validations:
+      required: true
