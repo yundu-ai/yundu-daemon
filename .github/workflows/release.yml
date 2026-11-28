@@ -279,9 +279,20 @@ jobs:
             aws s3 cp "release-assets/${name}" "s3://yunduapi-downloads/latest/${name}" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
           done
           aws s3 cp release-assets/latest.json "s3://yunduapi-downloads/latest.json" --endpoint-url "${R2_DOWNLOADS_ENDPOINT}"
+      - name: Detect GitHub App credentials for yundu-ai/homebrew-tap
+        id: tap-auth
+        env:
+          APP_ID: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          APP_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+        run: |
+          if [[ -n "${APP_ID:-}" && -n "${APP_KEY:-}" ]]; then
+            echo "has_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_app=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Mint short-lived GitHub App token for yundu-ai/homebrew-tap
         id: tap-app-token
-        if: ${{ secrets.HOMEBREW_TAP_APP_ID != '' && secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
+        if: steps.tap-auth.outputs.has_app == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
